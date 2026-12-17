@@ -1,0 +1,93 @@
+swagger: "2.0"
+info:
+  title: Copiloto Confiabilidad API
+  description: "Prototipo TAF DTEI Grupo 3. Predice fallas de equipos críticos, busca la reparación en manuales OEM y genera borradores de SOLPED con firma humana. Datos simulados."
+  version: "1.0.0"
+# CAMBIAR por el dominio de Railway, sin https:// (ej. copiloto-apellido.up.railway.app)
+host: TU-SERVICIO.up.railway.app
+basePath: /
+schemes:
+  - https
+produces:
+  - application/json
+paths:
+  /equipos:
+    get:
+      operationId: ListarEquipos
+      summary: Lista los equipos críticos monitoreados
+      description: "Devuelve los códigos y nombres de los equipos críticos de la Planta Concentradora. Úsalo cuando el usuario no sepa el código del equipo."
+      responses:
+        "200":
+          description: Lista de equipos
+          schema:
+            type: object
+  /predecir_falla:
+    get:
+      operationId: PredecirFalla
+      summary: "Paso 1: predice la falla de un equipo"
+      description: "Ejecuta el modelo de machine learning con la última lectura de sensores (vibración, amperaje, temperatura) y devuelve probabilidad de falla a 30 días, nivel de riesgo y días de vida remanente."
+      parameters:
+        - name: equipo_id
+          in: query
+          required: true
+          type: string
+          description: "Código del equipo, por ejemplo MOL-02"
+      responses:
+        "200":
+          description: Predicción
+          schema:
+            type: object
+  /buscar_reparacion:
+    get:
+      operationId: BuscarReparacion
+      summary: "Paso 2: busca el procedimiento y el repuesto"
+      description: "Identifica el modo de falla probable y devuelve el procedimiento de reparación, el repuesto con su código SAP, stock y lead time, y la cita del manual OEM."
+      parameters:
+        - name: equipo_id
+          in: query
+          required: true
+          type: string
+          description: "Código del equipo, por ejemplo MOL-02"
+      responses:
+        "200":
+          description: Reparación y repuesto
+          schema:
+            type: object
+  /generar_solped:
+    get:
+      operationId: GenerarSolped
+      summary: "Paso 3: genera el borrador de SOLPED u OT"
+      description: "Genera un BORRADOR de solicitud de pedido y orden de trabajo. No registra nada en SAP: queda pendiente de firma del ingeniero."
+      parameters:
+        - name: equipo_id
+          in: query
+          required: true
+          type: string
+          description: "Código del equipo, por ejemplo MOL-02"
+        - name: cantidad
+          in: query
+          required: false
+          type: integer
+          default: 1
+          description: "Cantidad de repuestos requerida"
+      responses:
+        "200":
+          description: Borrador de SOLPED
+          schema:
+            type: object
+  /diagnostico_completo:
+    get:
+      operationId: DiagnosticoCompleto
+      summary: "Pasos 1, 2 y 3 en una sola llamada"
+      description: "Ejecuta el flujo completo para un equipo: predicción de falla, búsqueda de reparación y borrador de SOLPED."
+      parameters:
+        - name: equipo_id
+          in: query
+          required: true
+          type: string
+          description: "Código del equipo, por ejemplo MOL-02"
+      responses:
+        "200":
+          description: Diagnóstico completo
+          schema:
+            type: object
