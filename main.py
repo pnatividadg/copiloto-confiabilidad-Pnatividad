@@ -12,6 +12,7 @@ Todos los datos son SIMULADOS (caso académico). El servicio NO escribe en SAP:
 solo genera borradores que un ingeniero debe revisar y firmar.
 """
 
+from contextlib import asynccontextmanager
 from datetime import date, timedelta
 import hashlib
 
@@ -21,6 +22,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, recall_score, roc_auc_score
 from sklearn.model_selection import train_test_split
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 # ---------------------------------------------------------------------------
 # 1. DATOS SIMULADOS: equipos críticos y última lectura de sensores (PI System)
@@ -317,10 +320,75 @@ def _mensaje_solped(eq, pred, r, a_comprar, prioridad, fecha_req):
 # ---------------------------------------------------------------------------
 # 5. API (FastAPI)
 # ---------------------------------------------------------------------------
+# ---- Servidor MCP (para conectar el agente de Copilot Studio como herramienta MCP)
+mcp = FastMCP(
+    "Copiloto Confiabilidad",
+    instructions=("Herramientas de mantenimiento predictivo y abastecimiento de la Planta Concentradora. "
+                  "Orden recomendado: predecir_falla -> buscar_reparacion -> generar_solped. Datos simulados."),
+    stateless_http=True,
+    json_response=True,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+
+def _seguro(fn, *args):
+    try:
+        return fn(*args)
+    except HTTPException as e:
+        return {"error": e.detail}
+
+
+@mcp.tool()
+def listar_equipos() -> dict:
+    """Lista los equipos críticos monitoreados de la Planta Concentradora con su código (ej. MOL-02 = Molino de bolas N°2). Úsala si el usuario no da el código del equipo."""
+    return listar_equipos_api()
+
+
+@mcp.tool()
+def predecir_falla(equipo_id: str) -> dict:
+    """PASO 1. Ejecuta el modelo de machine learning con la última lectura de sensores del equipo (vibración, amperaje, temperatura) y devuelve la probabilidad de falla a 30 días, el nivel de riesgo y los días de vida remanente. equipo_id: código como MOL-02."""
+    return _seguro(lambda e: _prediccion(_equipo(e)), equipo_id)
+
+
+@mcp.tool()
+def buscar_reparacion(equipo_id: str) -> dict:
+    """PASO 2. Devuelve el modo de falla probable, el procedimiento de reparación, el repuesto (código SAP, stock, lead time) y la cita del manual OEM. Úsala si el riesgo es MEDIO o ALTO."""
+    def f(e):
+        eq = _equipo(e)
+        return _reparacion(eq, _prediccion(eq)["variable_critica"])
+    return _seguro(f, equipo_id)
+
+
+@mcp.tool()
+def generar_solped(equipo_id: str, cantidad: int = 1) -> dict:
+    """PASO 3. Genera un BORRADOR de SOLPED/OT pendiente de firma del ingeniero. No registra nada en SAP. Úsala si el riesgo es ALTO o el usuario lo pide."""
+    def f(e):
+        eq = _equipo(e)
+        pred = _prediccion(eq)
+        return _solped(eq, pred, _reparacion(eq, pred["variable_critica"]), max(1, min(int(cantidad), 20)))
+    return _seguro(f, equipo_id)
+
+
+@mcp.tool()
+def diagnostico_completo(equipo_id: str) -> dict:
+    """Ejecuta los pasos 1, 2 y 3 en una sola llamada: predicción de falla, reparación y borrador de SOLPED."""
+    return _seguro(lambda e: diagnostico_completo_api(e), equipo_id)
+
+
+mcp_app = mcp.streamable_http_app()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    async with mcp.session_manager.run():
+        yield
+
+
 app = FastAPI(
     title="Copiloto de Confiabilidad y Abastecimiento - API",
-    description="Prototipo TAF DTEI Grupo 3: Modelo ML -> API -> Agente (Copilot Studio). Datos simulados.",
-    version="1.0.0",
+    description="Prototipo TAF DTEI Grupo 3: Modelo ML -> API -> Agente (Copilot Studio). Datos simulados. MCP en /mcp",
+    version="1.1.0",
+    lifespan=lifespan,
 )
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
@@ -328,12 +396,12 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 @app.get("/", summary="Estado del servicio")
 def inicio():
     return {"servicio": "Copiloto de Confiabilidad y Abastecimiento", "estado": "activo",
-            "endpoints": ["/equipos", "/predecir_falla", "/buscar_reparacion", "/generar_solped",
+            "mcp": "/mcp", "endpoints": ["/equipos", "/predecir_falla", "/buscar_reparacion", "/generar_solped",
                           "/diagnostico_completo", "/modelo", "/docs"]}
 
 
 @app.get("/equipos", summary="Lista de equipos críticos monitoreados")
-def listar_equipos():
+def listar_equipos_api():
     """Devuelve los equipos críticos de la Planta Concentradora con su código."""
     lista = [{"equipo_id": k, "equipo": v["nombre"], "tipo": v["tipo"], "linea": v["linea"]}
              for k, v in EQUIPOS.items()]
@@ -369,7 +437,7 @@ def generar_solped(equipo_id: str = Query(..., description="Código del equipo, 
 
 
 @app.get("/diagnostico_completo", summary="Pasos 1+2+3 en una sola llamada")
-def diagnostico_completo(equipo_id: str = Query(..., description="Código del equipo, ej. MOL-02")):
+def diagnostico_completo_api(equipo_id: str = Query(..., description="Código del equipo, ej. MOL-02")):
     """Ejecuta el flujo completo: predicción -> reparación -> borrador de SOLPED."""
     eq = _equipo(equipo_id)
     pred = _prediccion(eq)
@@ -383,3 +451,7 @@ def diagnostico_completo(equipo_id: str = Query(..., description="Código del eq
 def info_modelo():
     """Devuelve las métricas del modelo en el conjunto de prueba (para la Fase V del CPMAI)."""
     return METRICAS
+
+
+# El servidor MCP queda en /mcp (se monta al final para no tapar las rutas REST)
+app.mount("/", mcp_app)
